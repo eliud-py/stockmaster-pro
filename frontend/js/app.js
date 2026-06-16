@@ -3,31 +3,68 @@ const API_URL = 'http://localhost:3000/api';
 let currentUser = null;
 let currentStore = null;
 let currentPage = 'dashboard';
-let cart = []; // Carrito de ventas
+let cart = [];
 
 let data = {
     users: [], stores: [], categories: [], products: [],
-    sales: [], purchases: [], expenses: [], suppliers: [], logs: [], stock: {}
+    sales: [], purchases: [], expenses: [], suppliers: [], logs: [], stock: {},
+    alerts: []
 };
 
 // SESSION
 function saveLocalData() {
     localStorage.setItem('smp_session', JSON.stringify({
         currentUserId: currentUser?.id,
-        currentStoreId: currentStore?.id
+        currentStoreId: currentStore?.id,
+        expiresAt: Date.now() + 8 * 60 * 60 * 1000
     }));
 }
 
 function loadLocalSession() {
-    try { return JSON.parse(localStorage.getItem('smp_session')); } catch { return null; }
+    try {
+        const session = JSON.parse(localStorage.getItem('smp_session'));
+        if (!session) return null;
+        if (session.expiresAt && session.expiresAt < Date.now()) {
+            localStorage.removeItem('smp_session');
+            localStorage.removeItem('smp_token');
+            return null;
+        }
+        return session;
+    } catch { return null; }
+}
+// Escapa HTML para prevenir XSS
+function safe(str) {
+    if (str == null) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+function safeImg(src) {
+    if (!src) return '';
+    const s = String(src).trim();
+    if (s.startsWith('data:image/')) return s;
+    if (/^https?:\/\//i.test(s)) return safe(s);
+    return '';
 }
 
 // API
 async function apiCall(endpoint, method = 'GET', body = null) {
-    const config = { method, headers: { 'Content-Type': 'application/json' } };
+    const config = {
+        method,
+        credentials: 'include',   // envía la cookie smp_token automáticamente
+        headers: { 'Content-Type': 'application/json' }
+    };
     if (body) config.body = JSON.stringify(body);
     try {
         const response = await fetch(`${API_URL}/${endpoint}`, config);
+        if (response.status === 401) {
+            logout();
+            throw new Error('Sesion expirada. Por favor inicia sesion de nuevo.');
+        }
         if (!response.ok) { const e = await response.json(); throw new Error(e.message || 'Error'); }
         return await response.json();
     } catch (error) {
@@ -36,7 +73,6 @@ async function apiCall(endpoint, method = 'GET', body = null) {
         throw error;
     }
 }
-
 async function loadData() {
     try {
         const [users, stores, categories, products, suppliers, logs] = await Promise.all([
@@ -45,6 +81,8 @@ async function loadData() {
         ]);
         data.users = users; data.stores = stores; data.categories = categories;
         data.products = products; data.suppliers = suppliers; data.logs = logs;
+        // Cargar alertas
+        try { data.alerts = await apiCall('alerts'); } catch { data.alerts = []; }
 
         const session = loadLocalSession();
         if (session?.currentUserId) {
@@ -115,6 +153,7 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
         const response = await apiCall('auth/login', 'POST', { email, password });
         if (response.user) {
             currentUser = response.user;
+            
             currentStore = currentUser.storeId
                 ? data.stores.find(s => s.id === currentUser.storeId)
                 : data.stores[0];
@@ -132,14 +171,17 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
 });
 
 function logout() {
-    addLog('LOGOUT', `Cierre de sesion - ${currentUser?.name}`);
+    const wasLoggedIn = !!currentUser;
+    if (wasLoggedIn) {
+        addLog('LOGOUT', `Cierre de sesion - ${currentUser?.name}`);
+        apiCall('auth/logout', 'POST').catch(() => {});
+    }
     currentUser = null; currentStore = null; cart = [];
     localStorage.removeItem('smp_session');
     document.getElementById('loginScreen').style.display = 'flex';
     document.getElementById('mainSystem').style.display = 'none';
-    showToast('Sesion cerrada');
+    if (wasLoggedIn) showToast('Sesion cerrada');
 }
-
 // INTERFAZ
 function initUI() {
     document.getElementById('sidebarUserName').textContent = currentUser.name;
@@ -151,7 +193,7 @@ function initUI() {
     const avatar = document.querySelector('.avatar');
     if (avatar) {
         if (currentUser.photo) {
-            avatar.innerHTML = `<img src="${currentUser.photo}" style="width:60px;height:60px;border-radius:50%;object-fit:cover;cursor:pointer;" onclick="triggerPhotoUpload()" title="Cambiar foto">`;
+           avatar.innerHTML = `<img src="${safeImg(currentUser.photo)}" style="width:60px;height:60px;border-radius:50%;object-fit:cover;cursor:pointer;" onclick="triggerPhotoUpload()" title="Cambiar foto">`;
         } else {
             avatar.innerHTML = `<i class="fas fa-user-circle" style="cursor:pointer;" onclick="triggerPhotoUpload()" title="Agregar foto"></i>`;
         }
@@ -205,6 +247,9 @@ function initUI() {
     document.getElementById('menuToggle').onclick = () => {
         document.getElementById('sidebar').classList.toggle('mobile-open');
     };
+
+    // Actualizar campana de alertas
+    renderAlertBell();
 }
 
 async function cambiarTienda() {
@@ -256,7 +301,7 @@ async function renderDashboard() {
 
         const [sales, purchases, expenses, stockData] = await Promise.all([
             apiCall(`sales?${params}`), apiCall(`purchases?${params}`),
-            apiCall(`expenses?${params}`), apiCall(`stock?storeId=${currentStore?.id || ''}`)
+           apiCall(`expenses?${params}`), apiCall(currentStore?.id ? `stock?storeId=${currentStore.id}` : 'stock')
         ]);
 
         data.sales = sales; data.purchases = purchases; data.expenses = expenses;
@@ -423,7 +468,7 @@ function renderProductCard(p, storeId) {
             onmouseout="this.style.transform='';this.style.borderColor='transparent'"
             class="product-card" data-id="${p.id}" data-name="${p.name.toLowerCase()}">
             ${p.image
-                ? `<img src="${p.image}" style="width:100%;height:100px;object-fit:cover;border-radius:8px;margin-bottom:8px;">`
+                ? `<img src="${safeImg(p.image)}" style="width:100%;height:100px;object-fit:cover;border-radius:8px;margin-bottom:8px;">`
                 : `<div style="width:100%;height:100px;background:linear-gradient(135deg,#667eea,#764ba2);border-radius:8px;margin-bottom:8px;display:flex;align-items:center;justify-content:center;">
                     <i class="fas fa-box" style="font-size:36px;color:white;opacity:0.7;"></i>
                    </div>`
@@ -431,6 +476,10 @@ function renderProductCard(p, storeId) {
             <div style="font-weight:600;font-size:13px;margin-bottom:4px;">${p.name}</div>
             <div style="color:#667eea;font-weight:700;font-size:15px;">C$ ${p.price}</div>
             <div style="font-size:11px;color:#999;margin-top:4px;">Stock: ${stock} ${p.unit}</div>
+            ${stock === 0 ? `<button onclick="event.stopPropagation();sendRestockAlert(${p.id},'${p.name.replace(/'/g,'')}')" 
+                style="margin-top:6px;width:100%;padding:4px;background:#ffc107;color:#333;border:none;border-radius:4px;cursor:pointer;font-size:11px;">
+                <i class='fas fa-truck'></i> Solicitar
+            </button>` : ''}
         </div>
     `;
 }
@@ -531,6 +580,57 @@ async function processSale() {
     const storeId = currentUser.role === 'seller' ? currentUser.storeId : currentStore?.id;
     if (!storeId) return showToast('No hay tienda seleccionada', 'error');
 
+    const total = cart.reduce((s, i) => s + i.price * i.qty, 0);
+
+    // Mostrar modal de cobro
+    openModal('Cobro - Efectivo', `
+        <div style="text-align:center;margin-bottom:20px;">
+            <div style="font-size:14px;color:#666;margin-bottom:5px;">Total a cobrar</div>
+            <div style="font-size:36px;font-weight:900;color:#667eea;">C$ ${total.toFixed(2)}</div>
+        </div>
+        <div class="form-group" style="margin-bottom:15px;">
+            <label>Monto recibido (C$)</label>
+            <input type="number" id="montoRecibido" placeholder="0.00" step="0.01" min="${total.toFixed(2)}"
+                style="font-size:22px;text-align:center;font-weight:700;"
+                oninput="calcularCambio(${total.toFixed(2)})">
+        </div>
+        <div style="background:#f0fdf4;border:2px solid #28a745;border-radius:10px;padding:15px;text-align:center;display:none;" id="cambioBox">
+            <div style="font-size:13px;color:#666;">Cambio</div>
+            <div id="cambioAmount" style="font-size:32px;font-weight:900;color:#28a745;">C$ 0.00</div>
+        </div>
+        <div style="background:#fff3cd;border:2px solid #ffc107;border-radius:10px;padding:10px;text-align:center;display:none;margin-top:10px;" id="cambioError">
+            <span style="color:#856404;font-size:13px;">El monto recibido es menor al total</span>
+        </div>
+    `, () => confirmSale(total, storeId));
+}
+
+function calcularCambio(total) {
+    const recibido = parseFloat(document.getElementById('montoRecibido').value) || 0;
+    const cambio = recibido - total;
+    const cambioBox = document.getElementById('cambioBox');
+    const cambioError = document.getElementById('cambioError');
+    const cambioAmount = document.getElementById('cambioAmount');
+
+    if (recibido >= total) {
+        cambioBox.style.display = 'block';
+        cambioError.style.display = 'none';
+        cambioAmount.textContent = `C$ ${cambio.toFixed(2)}`;
+    } else if (recibido > 0) {
+        cambioBox.style.display = 'none';
+        cambioError.style.display = 'block';
+    } else {
+        cambioBox.style.display = 'none';
+        cambioError.style.display = 'none';
+    }
+}
+
+async function confirmSale(total, storeId) {
+    const recibido = parseFloat(document.getElementById('montoRecibido').value) || 0;
+    if (recibido < total) return showToast('El monto recibido es insuficiente', 'error');
+    const cambio = recibido - total;
+
+    closeModal();
+
     try {
         const invoiceItems = [];
         for (const item of cart) {
@@ -542,17 +642,16 @@ async function processSale() {
             invoiceItems.push({ ...item, saleId: sale.id });
         }
 
-        const total = cart.reduce((s, i) => s + i.price * i.qty, 0);
         const invoiceNumber = Date.now().toString().slice(-6);
-        await addLog('VENTA', `Factura #${invoiceNumber} - ${formatNumber(total)}`);
+        await addLog('VENTA', `Factura #${invoiceNumber} - C$ ${total.toFixed(2)}`);
 
-        printInvoice(invoiceItems, total, invoiceNumber);
+        printInvoice(invoiceItems, total, invoiceNumber, recibido, cambio);
         clearCart();
         showToast('Venta registrada exitosamente!');
     } catch (error) {}
 }
 
-function printInvoice(items, total, invoiceNumber) {
+function printInvoice(items, total, invoiceNumber, recibido = 0, cambio = 0) {
     const date = new Date();
     const storeName = currentStore?.name || data.stores.find(s => s.id === currentUser.storeId)?.name || 'SMP';
     const storeAddress = currentStore?.address || '';
@@ -620,6 +719,15 @@ function printInvoice(items, total, invoiceNumber) {
                 <span class="label">TOTAL:</span>
                 <span class="amount">C$ ${total.toFixed(2)}</span>
             </div>
+            ${recibido > 0 ? `
+            <div style="display:flex;justify-content:space-between;padding:5px 0;font-size:13px;">
+                <span>Efectivo recibido:</span>
+                <span>C$ ${recibido.toFixed(2)}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;padding:5px 0;font-size:15px;font-weight:bold;border-top:1px dashed #000;margin-top:4px;">
+                <span>Cambio:</span>
+                <span>C$ ${cambio.toFixed(2)}</span>
+            </div>` : ''}
             <div class="footer">
                 <p>Gracias por su compra!</p>
                 <p>Powered by StockMaster PRO</p>
@@ -1204,7 +1312,7 @@ function refreshUsersTable() {
         const store = data.stores.find(s => s.id === u.storeId);
         const roleLabel = u.role === 'admin' ? 'Admin' : u.role === 'store_admin' ? 'Admin Tienda' : 'Vendedor';
         tbody.innerHTML += `<tr>
-            <td>${u.photo ? `<img src="${u.photo}" style="width:35px;height:35px;border-radius:50%;object-fit:cover;">` : '<i class="fas fa-user-circle" style="font-size:30px;color:#ccc;"></i>'}</td>
+            <td>${u.photo ? `<img src="${safeImg(u.photo)}" style="width:35px;height:35px;border-radius:50%;object-fit:cover;">` : '<i class="fas fa-user-circle" style="font-size:30px;color:#ccc;"></i>'}</td>
             <td><strong>${u.name}</strong></td><td>${u.email}</td>
             <td>${roleLabel}</td><td>${store?.name||'-'}</td>
             <td>
@@ -1381,6 +1489,117 @@ function compressImage(file, maxSize) {
         };
         img.src = URL.createObjectURL(file);
     });
+}
+
+// SISTEMA DE ALERTAS
+function renderAlertBell() {
+    const topBar = document.querySelector('.top-bar');
+    if (!topBar) return;
+
+    // Remover campana existente
+    const existing = document.getElementById('alertBell');
+    if (existing) existing.remove();
+
+    // Solo para admin y store_admin
+    if (!currentUser || currentUser.role === 'seller') return;
+
+    // Filtrar alertas no leidas
+    const unread = data.alerts.filter(a => !a.isRead);
+
+    // Alertas automaticas de stock bajo
+    const storeId = currentUser.role === 'store_admin' ? currentUser.storeId : currentStore?.id;
+    const stockAlerts = [];
+    if (storeId) {
+        data.products.filter(p => p.active).forEach(p => {
+            const stock = data.stock[`${storeId}_${p.id}`] || 0;
+            if (stock === 0) stockAlerts.push({ product: p.name, stock, type: 'agotado' });
+            else if (stock < p.minStock) stockAlerts.push({ product: p.name, stock, min: p.minStock, type: 'bajo' });
+        });
+    }
+
+    const totalAlerts = unread.length + stockAlerts.length;
+
+    const bell = document.createElement('div');
+    bell.id = 'alertBell';
+    bell.style.cssText = 'position:relative;cursor:pointer;padding:8px;border-radius:10px;background:#f5f5f5;display:flex;align-items:center;gap:6px;';
+    bell.innerHTML = `
+        <i class="fas fa-bell" style="font-size:20px;color:${totalAlerts > 0 ? '#dc3545' : '#666'};"></i>
+        ${totalAlerts > 0 ? `<span style="position:absolute;top:-4px;right:-4px;background:#dc3545;color:white;border-radius:50%;width:18px;height:18px;font-size:11px;display:flex;align-items:center;justify-content:center;font-weight:700;">${totalAlerts > 9 ? '9+' : totalAlerts}</span>` : ''}
+    `;
+    bell.onclick = () => showAlertsPanel(unread, stockAlerts);
+    topBar.appendChild(bell);
+}
+
+function showAlertsPanel(unread, stockAlerts) {
+    const allAlerts = [
+        ...stockAlerts.map(a => ({
+            type: a.type === 'agotado' ? 'danger' : 'warning',
+            icon: a.type === 'agotado' ? 'fas fa-times-circle' : 'fas fa-exclamation-triangle',
+            title: a.type === 'agotado' ? 'Producto Agotado' : 'Stock Bajo',
+            message: a.type === 'agotado'
+                ? `<strong>${a.product}</strong> esta agotado`
+                : `<strong>${a.product}</strong> - Stock: ${a.stock} (Min: ${a.min})`,
+            auto: true
+        })),
+        ...unread.map(a => ({
+            type: 'info',
+            icon: 'fas fa-bell',
+            title: a.title || 'Alerta',
+            message: a.message,
+            id: a.id,
+            from: a.fromUser,
+            auto: false
+        }))
+    ];
+
+    const body = allAlerts.length > 0 ? allAlerts.map(a => `
+        <div style="padding:12px;border-left:4px solid ${a.type==='danger'?'#dc3545':a.type==='warning'?'#ffc107':'#667eea'};
+            background:${a.type==='danger'?'#f8d7da':a.type==='warning'?'#fff3cd':'#e8f0fe'};
+            border-radius:0 8px 8px 0;margin-bottom:10px;">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+                <i class="${a.icon}" style="color:${a.type==='danger'?'#dc3545':a.type==='warning'?'#856404':'#667eea'};"></i>
+                <strong style="font-size:13px;">${a.title}</strong>
+                ${a.from ? `<span style="font-size:11px;color:#666;margin-left:auto;">de: ${a.from}</span>` : ''}
+            </div>
+            <div style="font-size:13px;">${a.message}</div>
+            ${!a.auto && a.id ? `<button onclick="markAlertRead(${a.id})" style="margin-top:6px;font-size:11px;padding:3px 8px;background:#667eea;color:white;border:none;border-radius:4px;cursor:pointer;">Marcar leida</button>` : ''}
+        </div>
+    `).join('') : '<p style="text-align:center;color:#999;padding:20px;">Sin alertas pendientes</p>';
+
+    openModal('Alertas del Sistema', body, null);
+
+    // Ocultar botones del modal
+    const footer = document.querySelector('.modal-footer');
+    if (footer) footer.style.display = 'none';
+}
+
+async function markAlertRead(id) {
+    try {
+        await apiCall(`alerts/${id}/read`, 'PUT');
+        const alert = data.alerts.find(a => a.id === id);
+        if (alert) alert.isRead = true;
+        closeModal();
+        renderAlertBell();
+        showToast('Alerta marcada como leida');
+    } catch {}
+}
+
+async function sendRestockAlert(productId, productName) {
+    const storeId = currentUser.role === 'seller' ? currentUser.storeId : currentStore?.id;
+    const storeName = data.stores.find(s => s.id === storeId)?.name || '';
+    try {
+        await apiCall('alerts', 'POST', {
+            title: 'Solicitud de Reabastecimiento',
+            message: `<strong>${productName}</strong> necesita reabastecimiento en <strong>${storeName}</strong>`,
+            fromUser: currentUser.name,
+            fromRole: currentUser.role,
+            storeId,
+            productId,
+            isRead: false
+        });
+        showToast('Alerta enviada al administrador');
+        data.alerts = await apiCall('alerts');
+    } catch { showToast('Error al enviar alerta', 'error'); }
 }
 
 // INICIALIZACIÓN
